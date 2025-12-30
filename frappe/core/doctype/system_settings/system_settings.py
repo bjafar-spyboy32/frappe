@@ -64,6 +64,7 @@ class SystemSettings(Document):
 		force_web_capture_mode_for_uploads: DF.Check
 		hide_empty_read_only_fields: DF.Check
 		hide_footer_in_auto_email_reports: DF.Check
+		hide_shared_with_users_in_sidebar: DF.Check
 		language: DF.Link
 		lifespan_qrcode_image: DF.Int
 		link_field_results_limit: DF.Int
