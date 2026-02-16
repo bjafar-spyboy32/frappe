@@ -29,100 +29,542 @@ frappe.xcall = function (method, params, type, opts = {}) {
 
 // generic server call (call page, object)
 frappe.call = function (opts) {
-	if (!frappe.is_online()) {
-		frappe.show_alert(
-			{
-				indicator: "orange",
-				message: __("Connection Lost"),
-				subtitle: __("You are not connected to Internet. Retry after sometime."),
-			},
-			3
-		);
-	}
-	if (typeof arguments[0] === "string") {
-		opts = {
-			method: arguments[0],
-			args: arguments[1],
-			callback: arguments[2],
-			headers: arguments[3],
-		};
-	}
+	const helpers = frappe.call._helpers;
 
-	if (opts.quiet) {
-		opts.no_spinner = true;
-	}
-	var args = $.extend({}, opts.args);
+	// Check connectivity (side effect, but informational)
+	helpers.check_connectivity();
 
-	if (args.freeze) {
-		opts.freeze = opts.freeze || args.freeze;
-		opts.freeze_message = opts.freeze_message || args.freeze_message;
-	}
+	// Parse caller arguments (handle legacy calling convention)
+	var parsed = helpers.parse_caller_arguments(opts, arguments);
+	var options = parsed.opts;
 
-	// cmd
-	if (opts.module && opts.page) {
-		args.cmd = opts.module + ".page." + opts.page + "." + opts.page + "." + opts.method;
-	} else if (opts.doc) {
-		$.extend(args, {
-			cmd: "run_doc_method",
-			docs: frappe.get_doc(opts.doc.doctype, opts.doc.name),
-			method: opts.method,
-			args: opts.args,
+	// Validate API version and doc_origin
+	helpers.validate_api_version(options.api_version);
+	helpers.validate_doc_origin(options.doc_origin);
+
+	// Validate call type ONLY if no custom URL is provided
+	// When using custom URL, method/doc/page are optional since URL is already specified
+	if (!options.url) {
+		helpers.validate_call_type({
+			method: options.method,
+			doc: options.doc,
+			module: options.module,
+			page: options.page,
 		});
-	} else if (opts.method) {
-		args.cmd = opts.method;
 	}
 
-	var callback = function (data, response_text) {
-		if (data.task_id) {
-			// async call, subscribe
-			frappe.realtime.subscribe(data.task_id, opts);
+	// Resolve parameters precedence between top-level options and args
+	var resolved_params = helpers.resolve_parameter_precedence({
+		opts: { freeze: options.freeze, freeze_message: options.freeze_message },
+		args: { freeze: options.args?.freeze, freeze_message: options.args?.freeze_message },
+	});
 
-			if (opts.queued) {
-				opts.queued(data);
-			}
-		} else if (opts.callback) {
-			// ajax
-			return opts.callback(data, response_text);
-		}
-	};
+	// Normalize effective doc_origin and api_version
+	var doc_call_context = helpers.normalize_doc_call_context({
+		api_version: options.api_version,
+		doc_origin: options.doc_origin,
+		has_doc: !!options.doc,
+	});
 
-	let url = opts.url;
-	if (!url) {
-		let prefix = "/api/method/";
-		if (opts.api_version) {
-			prefix = `/api/${opts.api_version}/method/`;
-		}
-		url = prefix + args.cmd;
-		if (window.cordova) {
-			let host = frappe.request.url;
-			host = host.slice(0, host.length - 1);
-			url = host + url;
-		}
-		delete args.cmd;
-	}
+	// Build server payload
+	var payload_result = helpers.build_server_payload({
+		method: options.method,
+		args: options.args,
+		doc: options.doc,
+		doc_origin: doc_call_context.doc_origin,
+		api_version: doc_call_context.api_version,
+		module: options.module,
+		page: options.page,
+		has_custom_url: !!options.url,
+	});
 
-	// debouce if required
-	if (opts.debounce && frappe.request.is_fresh(args, opts.debounce)) {
+	// Build request URL
+	var url_result = helpers.build_request_url({
+		custom_url: options.url,
+		doc: options.doc,
+		doc_origin: doc_call_context.doc_origin,
+		api_version: doc_call_context.api_version,
+		cmd: payload_result.cmd,
+		method: options.method,
+	});
+
+	// Check debounce status
+	var debounce_check = helpers.check_debounce_status({
+		debounce: options.debounce,
+		cmd: payload_result.cmd,
+		payload: payload_result.payload,
+	});
+
+	if (debounce_check.should_skip) {
 		return Promise.resolve();
 	}
 
-	return frappe.request.call({
-		type: opts.type || "POST",
-		args: args,
-		success: callback,
-		error: opts.error,
-		always: opts.always,
-		btn: opts.btn,
-		freeze: opts.freeze,
-		freeze_message: opts.freeze_message,
-		headers: opts.headers || {},
-		error_handlers: opts.error_handlers || {},
-		async: opts.async,
-		silent: opts.silent,
-		api_version: opts.api_version,
-		url,
-		cache: opts.cache,
+	// Create success handler
+	var realtime_opts = $.extend({}, options, {
+		freeze: resolved_params.freeze,
+		freeze_message: resolved_params.freeze_message,
+		api_version: doc_call_context.api_version,
+		args: payload_result.payload,
 	});
+	var success_wrapper = helpers.route_success_callback({
+		callback: options.callback,
+		queued: options.queued,
+		realtime_opts: realtime_opts,
+	});
+
+	// Dispatch request
+	return frappe.request.call({
+		type: options.type || "POST",
+		args: payload_result.payload,
+		success: success_wrapper.handler,
+		error: options.error,
+		always: options.always,
+		btn: options.btn,
+		freeze: resolved_params.freeze,
+		freeze_message: resolved_params.freeze_message,
+		headers: options.headers || {},
+		error_handlers: options.error_handlers || {},
+		async: options.async,
+		silent: options.silent,
+		api_version: doc_call_context.api_version,
+		url: url_result.url,
+		cache: options.cache,
+	});
+};
+
+frappe.call._helpers = {
+	// Methods here are defined here to keep them encapsulated, without exposing them globally
+
+	/**
+	 * Shows connectivity warning if offline.
+	 * @returns {{ is_online: boolean }}
+	 */
+	check_connectivity() {
+		var is_online = frappe.is_online();
+		if (!is_online) {
+			frappe.show_alert(
+				{
+					indicator: "orange",
+					message: __("Connection Lost"),
+					subtitle: __("You are not connected to Internet. Retry after sometime."),
+				},
+				3 // Display time in seconds
+			);
+		}
+		return { is_online };
+	},
+
+	/**
+	 * Handles legacy calling convention: frappe.call(method, args, callback, headers)
+	 * @param {string|object} first_arg - The first argument passed to frappe.call
+	 * @param {IArguments} caller_arguments - The full arguments object from frappe.call
+	 * @returns {{ opts: object }}
+	 */
+	parse_caller_arguments(first_arg, caller_arguments) {
+		if (typeof first_arg === "string") {
+			var [ method, args, callback, headers ] = caller_arguments;
+
+			return {
+				opts: {
+					method,
+					args: args || {},
+					callback,
+					headers,
+				},
+			};
+		}
+
+		var opts = first_arg;
+		opts.args = opts.args || {};
+		
+		return { opts };
+	},
+
+	/**
+	 * Resolves parameter precedence between top-level opts and args.
+	 * Top-level options take precedence over args options.
+	 * @param {{ opts: object, args: object }} config
+	 * @returns {{ freeze: boolean, freeze_message: string|undefined }}
+	 */
+	resolve_parameter_precedence(config) {
+		var { opts, args } = config;
+
+		var resolved_freeze = opts.freeze || args.freeze || false;
+		var resolved_freeze_message = opts.freeze_message || args.freeze_message;
+
+		return {
+			freeze: resolved_freeze,
+			freeze_message: resolved_freeze_message,
+		};
+	},
+
+	/**
+	 * Validates API version parameter.
+	 * Throws if the provided version is not supported.
+	 * @param {string|undefined} api_version
+	 * @returns {{ is_valid: boolean }}
+	 */
+	validate_api_version(api_version) {
+		var valid_versions = ["v1", "v2"];
+		let is_valid = !api_version || valid_versions.includes(api_version);
+		if (!is_valid) {
+			console.error("frappe.call unsupported api_version");
+			throw new Error(
+				`frappe.call: api_version '${api_version}' is not supported. Use one of: ${valid_versions.join(", ")}`
+			);
+		}
+		return { is_valid };
+	},
+
+	/**
+	 * Validates doc_origin parameter.
+	 * Throws if the provided origin is not supported.
+	 * @param {string|undefined} doc_origin
+	 * @returns {{ is_valid: boolean }}
+	 */
+	validate_doc_origin(doc_origin) {
+		var valid_origins = ["memory", "database"];
+		let is_valid = !doc_origin || valid_origins.includes(doc_origin);
+		if (!is_valid) {
+			console.error("frappe.call unsupported doc_origin");
+			throw new Error(
+				`frappe.call: doc_origin '${doc_origin}' is not supported. Use one of: ${valid_origins.join(", ")}`
+			);
+		}
+		return { is_valid };
+	},
+
+	/**
+	 * Validates that at least one valid call type is specified.
+	 * Valid call types are: page method (module + page), document method (doc), or direct method (method).
+	 * Throws if none of the valid call types is specified.
+	 * @param {{ method: string|undefined, doc: object|undefined, module: string|undefined, page: string|undefined }} config
+	 * @returns {{ is_valid: boolean }}
+	 */
+	validate_call_type(config) {
+		var { method, doc, module, page } = config;
+		
+		var has_page_call = module != null && page != null;
+		var has_doc_call = doc != null;
+		var has_method_call = method != null;
+
+		let is_valid = has_page_call || has_doc_call || has_method_call;
+		if (is_valid) {
+			return { is_valid };
+		}
+
+		var missing_options = [
+			!has_method_call && "'method' (direct method call)",
+			!has_doc_call && "'doc' (document method call)",
+			!has_page_call && "'module' and 'page' (page method call)",
+		].filter(Boolean);
+
+		console.error("frappe.call invalid call configuration");
+		throw new Error(
+			`frappe.call: invalid call configuration. Must provide one of: ${missing_options.join(", ")}`
+		);
+	},
+
+	/**
+	 * Normalizes doc_origin and api_version by applying defaults based on provided options.
+	 * Both API v1 and v2 support both origins:
+	 * - 'memory' (default): Uses run_doc_method, sends full in-memory document to server
+	 * - 'database': Server loads document from DB (lighter payload)
+	 *
+	 * @param {{ api_version: string|undefined, doc_origin: string|undefined, has_doc: boolean }} config
+	 * @returns {{ api_version: string|undefined, doc_origin: string|undefined }}
+	 */
+	normalize_doc_call_context(config) {
+		var { api_version, doc_origin, has_doc } = config;
+
+		// doc_origin is only relevant when doc is provided
+		if (!has_doc) {
+			return {
+				api_version: api_version,
+				doc_origin: undefined,
+			};
+		}
+
+		var resolved_api_version = api_version;
+		var resolved_doc_origin = doc_origin || "memory";
+
+		// When api_version is not specified and doc_origin='database' is requested,
+		// we default to v1 for the database origin endpoint
+		if (resolved_doc_origin === "database" && !resolved_api_version) {
+			resolved_api_version = "v1";
+		}
+
+		return {
+			api_version: resolved_api_version,
+			doc_origin: resolved_doc_origin,
+		};
+	},
+
+	/**
+	 * Builds and prepares the server payload
+	 * Determinates the appropriate cmd and payload structure based on call type and doc_origin.
+	 * @param {{ method: string, args: object, doc: object|undefined, doc_origin: string|undefined, api_version: string|undefined, module: string|undefined, page: string|undefined, has_custom_url: boolean }} config
+	 * @returns {{ payload: object, cmd: string|undefined }}
+	 */
+	build_server_payload(config) {
+		var { method, args, doc, doc_origin, api_version, module, page, has_custom_url } = config;
+
+		var base_payload;
+		var cmd_value;
+
+		if (module && page) {
+			// Page method call
+			base_payload = $.extend({}, args);
+			cmd_value = `${module}.page.${page}.${page}.${method}`
+			
+			// Add cmd to payload if custom URL
+			if (has_custom_url) {
+				base_payload.cmd = cmd_value;
+			}
+		} else if (doc && doc_origin === "memory") {
+			// Document method call with memory origin
+			cmd_value = "run_doc_method";
+
+			const { doctype, name } = doc;
+			// Retrieve full document
+			// from in-memory cache if available, or from server if not in cache
+			const docs = frappe.get_doc(doctype, name);
+
+			base_payload = {
+				docs,
+				method,
+				args: { ...args },
+			};
+			
+			// Add cmd to payload if custom URL
+			if (has_custom_url) {
+				base_payload.cmd = cmd_value;
+			}
+		} else if (doc && doc_origin === "database") {
+			// Document method call with database origin
+			// Server loads document from DB (lighter payload).
+			cmd_value = undefined; // database origin doesn't use cmd
+			base_payload = $.extend({}, args);
+
+			// For v1: method is passed via run_method in form data
+			// For v2: method is in URL path, no need to add inside payload
+			if (api_version === "v1") {
+				base_payload.run_method = method;
+			}
+		} else if (method) {
+			// Direct method call
+			cmd_value = method;
+			base_payload = $.extend({}, args);
+			
+			// Add cmd to payload if custom URL
+			if (has_custom_url) {
+				base_payload.cmd = cmd_value;
+			}
+		} else {
+			// No call pattern specified (custom URL case)
+			// Just use args as-is, no cmd
+			cmd_value = undefined;
+			base_payload = $.extend({}, args);
+		}
+
+		return {
+			payload: base_payload,
+			cmd: cmd_value,
+		};
+	},
+
+	/**
+	 * Validates required parameters for database origin document method calls.
+	 * Throws if any required parameter is missing.
+	 * @param {{ doctype: string|undefined, name: string|undefined, method: string|undefined }} config
+	 * @returns {{ is_valid: boolean }}
+	 */
+	validate_document_method_params(config) {
+		var { doctype, name, method } = config;
+		
+		var has_doctype = doctype != null;
+		var has_name = name != null;
+		var has_method = method != null;
+
+		var is_valid = has_doctype && has_name && has_method;
+		if (!is_valid) {
+			var missing = [
+				!has_doctype && "doc.doctype (document doctype)",
+				!has_name && "doc.name (document name)",
+				!has_method && "method (method name to run on the document)",
+			].filter(Boolean);
+
+			if (missing.length) {
+				console.error("frappe.call missing parameters");
+				throw new Error(
+					`frappe.call: missing '${missing.join("', '")}' required for database origin document method calls`
+				);
+			}
+		}
+
+		return { is_valid };
+	},
+
+	/**
+	 * Builds URL for database origin document method calls.
+	 * Supports both v1 and v2 API versions:
+	 * - v1: POST to /api/v1/resource/<doctype>/<name>/ with run_method in form data
+	 * - v2: method is part of the URL path /api/v2/document/<doctype>/<name>/method/<method>/
+	 * @param {{ api_version: string, doctype: string, name: string, method?: string }} config
+	 * @returns {{ url: string }}
+	 */
+	build_doc_db_origin_url(config) {
+		var { api_version, doctype, name, method } = config;
+
+		var identifier = `${encodeURIComponent(doctype)}/${encodeURIComponent(name)}`;
+		var version = api_version || "v1";
+		var method_name = null;
+		var route;
+
+		switch (version) {
+			case "v2":
+				method_name = `method/${encodeURIComponent(method)}`;
+				route = "document";
+				break;
+			
+			case "v1":
+			default:
+				method_name = ""; // method is passed via form data in v1, not in URL
+				route = "resource";
+				break;
+		}
+		
+		var url = `/api/${version}/${route}/${identifier}`;
+		if (method_name) url += `/${method_name}`;
+		
+		return { url };
+	},
+
+	/**
+	 * Builds URL for standard method calls.
+	 * @param {{ api_version: string|undefined, cmd: string }} config
+	 * @returns {{ url: string }}
+	 */
+	build_standard_method_url(config) {
+		var { api_version, cmd } = config;
+
+		var prefix = "/api/method";
+		if (api_version) {
+			// Both 'v1' and 'v2' use same prefix for non-doc calls
+			prefix = `/api/${api_version}/method`;
+		}
+		return { url: `${prefix}/${cmd}` };
+	},
+
+	/**
+	 * Applies Cordova host prefix to URL.
+	 * @param {string} url
+	 * @returns {{ url: string }}
+	 */
+	apply_cordova_host(url) {
+		var host = frappe.request.url;
+		host = host.slice(0, host.length - 1);
+		return { url: `${host}${url}` };
+	},
+
+	/**
+	 * Builds the complete request URL if needed.
+	 * Throws (via validate_document_method_params) if required params are missing for database origin calls.
+	 * @param {{ custom_url: string|undefined, doc: object|undefined, doc_origin: string|undefined, api_version: string|undefined, cmd: string|undefined, method: string|undefined }} config
+	 * @returns {{ url: string }}
+	 */
+	build_request_url(config) {
+		var { custom_url, doc, doc_origin, api_version, cmd, method } = config;
+
+		// Use custom URL if provided
+		if (custom_url) {
+			return { url: custom_url };
+		}
+
+		var url;
+
+		// Database origin document method URL
+		if (doc && doc_origin === "database") {
+			// Validate required params for database origin — throws if missing
+			this.validate_document_method_params({
+				doctype: doc.doctype,
+				name: doc.name,
+				method: method,
+			});
+
+			var doc_url = this.build_doc_db_origin_url({
+				api_version: api_version,
+				doctype: doc.doctype,
+				name: doc.name,
+				method: method,
+			});
+			url = doc_url.url;
+		} else {
+			// Standard method URL
+			var std_url = this.build_standard_method_url({
+				api_version: api_version,
+				cmd: cmd,
+			});
+			url = std_url.url;
+		}
+
+		// Apply Cordova host if needed
+		if (window.cordova) {
+			var cordova_url = this.apply_cordova_host(url);
+			url = cordova_url.url;
+		}
+
+		return { url };
+	},
+
+	/**
+	 * Creates the success callback handler.
+	 * For async tasks, the realtime_opts object is passed to frappe.realtime.subscribe
+	 * which requires the full set of callback and cleanup options.
+	 * @param {{ callback: function|undefined, queued: function|undefined, realtime_opts: object }} config
+	 * @returns {function}
+	 */
+	route_success_callback(config) {
+		var { callback, queued, realtime_opts } = config;
+
+		const handler = (data, response_text) => {
+			// Async task: subscribe to realtime updates
+			if (data.task_id) {
+				frappe.realtime.subscribe(data.task_id, realtime_opts);
+
+				if (queued) {
+					queued(data);
+				}
+				return;
+			}
+
+			// Regular callback
+			if (callback) {
+				return callback(data, response_text);
+			}
+		};
+
+		return { handler };
+	},
+
+	/**
+	 * Checks if request should be debounced (skipped due to recent identical request).
+	 * @param {{ debounce: number|undefined, cmd: string, payload: object }} config
+	 * @returns {{ should_skip: boolean }}
+	 */
+	check_debounce_status(config) {
+		var { debounce, cmd, payload } = config;
+
+		if (!debounce) {
+			return { should_skip: false };
+		}
+
+		// Build args object with cmd for is_fresh check
+		var args_with_cmd = $.extend({}, payload, { cmd: cmd });
+		var is_fresh = frappe.request.is_fresh(args_with_cmd, debounce);
+
+		return { should_skip: is_fresh };
+	},
 };
 
 frappe.request.call = function (opts) {
