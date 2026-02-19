@@ -119,7 +119,9 @@ def add(parent, role, permlevel):
 
 
 @frappe.whitelist()
-def update(doctype: str, role: str, permlevel: int, ptype: str, value=None, if_owner=0) -> str | None:
+def update(
+	doctype: str, role: str, permlevel: int, ptype: str, value: str | None = None, if_owner: str | None = None
+) -> str | None:
 	"""Update role permission params.
 
 	Args:
@@ -127,7 +129,8 @@ def update(doctype: str, role: str, permlevel: int, ptype: str, value=None, if_o
 	        role (str): Role to be updated for, eg "Website Manager".
 	        permlevel (int): perm level the provided rule applies to
 	        ptype (str): permission type, example "read", "delete", etc.
-	        value (None, optional): value for ptype, None indicates False
+	        value (str, optional): value for ptype, None indicates False (0 for False, 1 for True)
+			if_owner (str, optional): if_owner flag, None indicates False (0 for False, 1 for True)
 
 	Return:
 	        str: Refresh flag if permission is updated successfully
@@ -140,6 +143,33 @@ def update(doctype: str, role: str, permlevel: int, ptype: str, value=None, if_o
 
 	if ptype == "report" and value == "1" and if_owner == "1":
 		frappe.throw(_("Cannot set 'Report' permission if 'Only If Creator' permission is set"))
+
+	# Submit -> Write permission must be set
+	# Amend -> Write and Create permission must be set
+	if ptype in ["submit", "amend"] and value == "1":
+		has_write, has_create = frappe.db.get_value(
+			"Custom DocPerm", {"role": role}, ["write", "create"], order_by="modified desc"
+		)
+		if ptype == "submit" and not has_write:
+			frappe.throw(_(f"Cannot set {ptype.capitalize()} permission without setting Write permission"))
+		if ptype == "amend" and not (has_create and has_write):
+			frappe.throw(
+				_(f"Cannot set {ptype.capitalize()} permission without setting Create or Write permission")
+			)
+
+	if ptype in ["write", "create"] and value == "0":
+		# cannot remove write and create permission without removing submit and amend permissions
+		has_submit, has_amend = frappe.db.get_value(
+			"Custom DocPerm", {"role": role}, ["submit", "amend"], order_by="modified desc"
+		)
+		if ptype == "write" and has_submit:
+			frappe.throw(
+				_(f"Cannot remove {ptype.capitalize()} permission without removing Submit permission")
+			)
+		if (ptype == "create" or ptype == "write") and has_amend:
+			frappe.throw(
+				_(f"Cannot remove {ptype.capitalize()} permission without removing Amend permission")
+			)
 
 	out = update_permission_property(doctype, role, permlevel, ptype, value, if_owner=if_owner)
 
