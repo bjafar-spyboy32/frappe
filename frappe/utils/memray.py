@@ -8,10 +8,10 @@ from enum import Enum
 from functools import wraps
 
 import frappe
+from frappe.recorder import RecorderConfig
 
 try:
 	import memray
-
 except ImportError:
 	memray = None
 
@@ -29,30 +29,41 @@ class MemrayModule(Enum):
 _memray_lock = threading.Lock()
 
 
+def _memray_enabled():
+	if getattr(frappe.conf, "memray_profile", False):
+		return True
+
+	if RecorderConfig.retrieve() is not None:
+		return RecorderConfig.retrieve().memray_profile
+
+	return False
+
+
+def _module_enabled(module: MemrayModule):
+	enabled_modules = getattr(frappe.conf, "memray_modules", None)
+
+	if not enabled_modules:
+		return True
+
+	return module.value in enabled_modules
+
+
 def memray_profile(module: MemrayModule):
 	def decorator(func):
 		@wraps(func)
 		def wrapper(*args, **kwargs):
-			global _memray_active
-
-			if not getattr(frappe.conf, "memray_profile", False):
+			if not _memray_enabled():
 				return func(*args, **kwargs)
 
 			if memray is None:
-				raise RuntimeError("memray_profile is true but memray is not installed")
+				raise RuntimeError("memray profiling enabled but memray is not installed")
 
-			if not getattr(frappe.conf, "memray_modules", False):
-				return func(*args, **kwargs)
-
-			enabled_modules = frappe.conf.memray_modules
-			enabled_modules = {MemrayModule(m) for m in enabled_modules}
-
-			if module not in enabled_modules:
+			if not _module_enabled(module):
 				return func(*args, **kwargs)
 
 			filename = f"memray-{module.value}-{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}.bin"
-
 			path = frappe.get_site_path("profiler", "memray", filename)
+
 			os.makedirs(os.path.dirname(path), exist_ok=True)
 
 			if not _memray_lock.acquire(blocking=False):

@@ -241,6 +241,10 @@ def log_request(request, response):
 NO_CACHE_HEADERS = {"Cache-Control": "no-store,no-cache,must-revalidate,max-age=0"}
 
 
+from frappe.utils.memray import MemrayModule, memray_profile
+
+
+@memray_profile(MemrayModule.API)
 def process_response(response: Response):
 	if not response:
 		return
