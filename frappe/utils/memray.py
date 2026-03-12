@@ -11,6 +11,7 @@ import frappe
 
 try:
 	import memray
+
 except ImportError:
 	memray = None
 
@@ -28,17 +29,17 @@ class MemrayModule(Enum):
 _memray_lock = threading.Lock()
 
 
-def enable_memray_trace(module: MemrayModule):
+def memray_profile(module: MemrayModule):
 	def decorator(func):
 		@wraps(func)
 		def wrapper(*args, **kwargs):
 			global _memray_active
 
-			if not getattr(frappe.conf, "enable_memray", False):
+			if not getattr(frappe.conf, "memray_profile", False):
 				return func(*args, **kwargs)
 
 			if memray is None:
-				raise RuntimeError("enable_memray is true but memray is not installed")
+				raise RuntimeError("memray_profile is true but memray is not installed")
 
 			if not getattr(frappe.conf, "memray_modules", False):
 				return func(*args, **kwargs)
