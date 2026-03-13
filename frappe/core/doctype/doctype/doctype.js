@@ -5,6 +5,8 @@ frappe.ui.form.on("DocType", {
 	onload: function (frm) {
 		if (frm.is_new() && !frm.doc?.fields) {
 			frappe.listview_settings["DocType"].new_doctype_dialog();
+		} else if (frm.is_new()) {
+			frm.set_value("allow_auto_repeat", 0);
 		}
 		frm.call("check_pending_migration");
 	},
