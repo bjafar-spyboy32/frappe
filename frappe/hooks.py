@@ -153,9 +153,15 @@ jinja = {
 require_type_annotated_api_methods = True
 
 standard_queries = {"User": "frappe.core.doctype.user.user.user_query"}
-
+automation_rule_config = {"allowed_doctypes": ["ToDo"]}
 doc_events = {
 	"*": {
+		"before_save": [
+			"frappe.automation.doctype.automation_rule.automation_rule.apply_automations",
+		],
+		"after_insert": [
+			"frappe.automation.doctype.automation_rule.automation_rule.apply_automations",
+		],
 		"on_update": [
 			"frappe.desk.notifications.clear_doctype_notifications",
 			"frappe.workflow.doctype.workflow_action.workflow_action.process_workflow_actions",
@@ -165,6 +171,7 @@ doc_events = {
 			"frappe.core.doctype.user_type.user_type.apply_permissions_for_non_standard_user_type",
 			"frappe.core.doctype.permission_log.permission_log.make_perm_log",
 			"frappe.search.sqlite_search.update_doc_index",
+			"frappe.automation.doctype.automation_rule.automation_rule.apply_automations",
 		],
 		"after_rename": "frappe.desk.notifications.clear_doctype_notifications",
 		"on_cancel": [
@@ -176,6 +183,7 @@ doc_events = {
 			"frappe.desk.notifications.clear_doctype_notifications",
 			"frappe.workflow.doctype.workflow_action.workflow_action.process_workflow_actions",
 			"frappe.search.sqlite_search.delete_doc_index",
+			"frappe.automation.doctype.automation_rule.automation_rule.clear_scheduled_jobs_reference",
 		],
 		"on_update_after_submit": [
 			"frappe.workflow.doctype.workflow_action.workflow_action.process_workflow_actions",
@@ -238,6 +246,7 @@ scheduler_events = {
 		"frappe.email.queue.retry_sending_emails",
 		"frappe.monitor.flush",
 		"frappe.integrations.doctype.google_calendar.google_calendar.sync",
+		"frappe.automation.doctype.automation_rule.automation_rule.execute_automation_logs",
 	],
 	"hourly": [],
 	# Maintenance queue happen roughly once an hour but don't align with wall-clock time of *:00
