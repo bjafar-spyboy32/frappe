@@ -108,6 +108,32 @@ frappe.ui.form.on("Webhook", {
 				return dialog;
 			});
 		}
+
+		// When global webhook_secret is set in site_config, hide the secret field and show a message only
+		if (frm.doc.enable_security) {
+			frappe.call({
+				method: "frappe.integrations.doctype.webhook.webhook.has_global_webhook_secret",
+				callback: (r) => {
+					if (r.message) {
+						frm.toggle_reqd("webhook_secret", false);
+						frm.set_df_property("webhook_secret", "hidden", 1);
+						frm.set_df_property(
+							"sb_security",
+							"description",
+							__(
+								"Webhook secret is managed from site_config.json and is not displayed here."
+							)
+						);
+					} else {
+						frm.set_df_property("webhook_secret", "hidden", 0);
+						frm.set_df_property("sb_security", "description", "");
+					}
+				},
+			});
+		} else {
+			frm.set_df_property("webhook_secret", "hidden", 0);
+			frm.set_df_property("sb_security", "description", "");
+		}
 	},
 
 	request_structure: (frm) => {
@@ -119,7 +145,26 @@ frappe.ui.form.on("Webhook", {
 	},
 
 	enable_security: (frm) => {
-		frm.toggle_reqd("webhook_secret", frm.doc.enable_security);
+		frappe.call({
+			method: "frappe.integrations.doctype.webhook.webhook.has_global_webhook_secret",
+			callback: (r) => {
+				const use_global = r.message;
+				frm.toggle_reqd("webhook_secret", frm.doc.enable_security && !use_global);
+				if (frm.doc.enable_security && use_global) {
+					frm.set_df_property("webhook_secret", "hidden", 1);
+					frm.set_df_property(
+						"sb_security",
+						"description",
+						__(
+							"Webhook secret is managed from site_config.json and is not displayed here."
+						)
+					);
+				} else {
+					frm.set_df_property("webhook_secret", "hidden", 0);
+					frm.set_df_property("sb_security", "description", "");
+				}
+			},
+		});
 	},
 });
 
