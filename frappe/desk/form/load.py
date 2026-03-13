@@ -193,13 +193,17 @@ def get_attachments(dt, dn):
 def get_versions(doc: "Document") -> list[dict]:
 	if not doc.meta.track_changes:
 		return []
-	return frappe.get_all(
+	versions = frappe.get_all(
 		"Version",
 		filters=dict(ref_doctype=doc.doctype, docname=str(doc.name)),
 		fields=["name", "owner", "creation", "data"],
 		limit=10,
 		order_by="creation desc",
 	)
+	if not versions:
+		return []
+	doc.apply_fieldlevel_read_permissions(versions=versions)
+	return versions
 
 
 @frappe.whitelist()

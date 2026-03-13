@@ -80,6 +80,8 @@ class Version(Document):
 		if not self.data:
 			return
 
+		doc = frappe.get_doc(self.ref_doctype, self.docname)
+		doc.apply_fieldlevel_read_permissions(versions=[self])
 		data = self.get_data()
 		changed = data.get("changed", [])
 		if not changed:
