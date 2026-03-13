@@ -40,6 +40,7 @@
   "max_signups_allowed_per_hour",
   "login_methods_section",
   "allow_login_using_mobile_number",
+  "allow_mobile_login_with_otp",
   "allow_login_using_user_name",
   "column_break_uhqk",
   "login_with_email_link",
@@ -258,6 +259,14 @@
    "fieldname": "allow_login_using_mobile_number",
    "fieldtype": "Check",
    "label": "Allow Login using Mobile Number"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:doc.allow_login_using_mobile_number == 1",
+   "description": "When enabled, users can login with mobile number using OTP instead of password. Requires SMS Settings to be configured.",
+   "fieldname": "allow_mobile_login_with_otp",
+   "fieldtype": "Check",
+   "label": "Allow Mobile Login with OTP"
   },
   {
    "default": "0",
@@ -751,10 +760,6 @@
    "fieldtype": "Select",
    "label": "Show External Link Warning",
    "options": "Never\nAsk\nAlways"
-  },
-  {
-   "fieldname": "column_break_odhl",
-   "fieldtype": "Column Break"
   },
   {
    "depends_on": "eval:doc.enable_two_factor_auth==1 && doc.two_factor_method==\"SMS\"",
