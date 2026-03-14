@@ -18,6 +18,7 @@ from frappe.monitor import add_data_to_monitor
 from frappe.permissions import get_role_permissions, get_roles, has_permission
 from frappe.utils import cint, cstr, flt, format_duration, get_html_format, sbool
 from frappe.utils.caching import request_cache
+from frappe.utils.xlsxutils import XLSXMetadata, handle_html, make_xlsx
 
 
 def get_report_doc(report_name):
@@ -377,7 +378,6 @@ def run_export_query_job(user_email: str, form_params, csv_params):
 
 def _export_query(form_params, csv_params, populate_response=True):
 	from frappe.desk.utils import get_csv_bytes, provide_binary_file
-	from frappe.utils.xlsxutils import handle_html, make_xlsx
 
 	report_name = form_params.report_name
 	file_format_type = form_params.file_format_type
@@ -401,7 +401,10 @@ def _export_query(form_params, csv_params, populate_response=True):
 	)
 
 	data = frappe._dict(data)
-	data.filters = form_params.applied_filters
+
+	data.report_name = report_name
+	data.filters = form_params.filters
+	data.applied_filters = form_params.applied_filters
 
 	if not data.columns:
 		frappe.respond_as_web_page(
@@ -416,30 +419,31 @@ def _export_query(form_params, csv_params, populate_response=True):
 
 	format_fields(data)
 
-	xlsx_data, column_widths, header_index = build_xlsx_data(
+	xlsx_data, column_widths, styles = build_xlsx_data(
 		data,
 		visible_idx,
 		include_indentation,
 		include_filters=include_filters,
 		include_hidden_columns=include_hidden_columns,
 		ignore_visible_idx=ignore_visible_idx,
+		build_styles=file_format_type == "Excel",
 	)
 
 	if file_format_type == "CSV":
+		file_extension = "csv"
+
 		content = get_csv_bytes(
 			[[handle_html(v) if isinstance(v, str) else v for v in r] for r in xlsx_data],
 			csv_params,
 		)
-		file_extension = "csv"
 	elif file_format_type == "Excel":
 		file_extension = "xlsx"
-		content = make_xlsx(
-			xlsx_data,
-			"Query Report",
-			column_widths=column_widths,
-			header_index=header_index,
-			has_filters=bool(include_filters),
-		).getvalue()
+		content = make_xlsx(xlsx_data, report_name, column_widths=column_widths, styles=styles).getvalue()
+	else:
+		frappe.throw(
+			title=_("Unsupported file format: {0}").format(file_format_type),
+			msg=_("Supported formats are CSV and Excel."),
+		)
 
 	if include_filters:
 		for value in (data.filters or {}).values():
@@ -478,6 +482,10 @@ def format_fields(data: frappe._dict) -> None:
 					row[index] = round(row[index], col.get("precision"))
 
 
+def parse_filter_value(value):
+	return ", ".join([cstr(x) for x in value]) if isinstance(value, list) else cstr(value)
+
+
 def build_xlsx_data(
 	data: frappe._dict,
 	visible_idx: list[int],
@@ -485,24 +493,29 @@ def build_xlsx_data(
 	include_filters: bool = False,
 	ignore_visible_idx: bool = False,
 	include_hidden_columns: bool = False,
-) -> tuple[list[list[Any]], list[int], int]:
+	build_styles: bool = False,
+) -> tuple[list[list[Any]], list[int], dict | None]:
 	"""
 	Build Excel data structure from report data with proper formatting.
 
 	Args:
-		data: Report data containing columns, result, and filters
+		data: Report data containing report name, columns, result, applied_filters, filters etc.
 		visible_idx: List of row indices that are visible in the report
 		include_indentation: Whether to include indentation for tree-like data
 		include_filters: Whether to include filter rows at the top of the Excel sheet
 		ignore_visible_idx: Whether to ignore the visible_idx parameter
 		include_hidden_columns: Whether to include columns marked as hidden
+		build_styles: Whether to build style metadata for Excel formatting
 
 	Returns:
 		tuple: A tuple containing:
 			- result: List of rows for the Excel sheet
 			- column_widths: List of column widths for the Excel sheet
-			- header_index: Index of the header row in the result
+			- styles: Dictionary of styles for Excel formatting (if applicable)
 	"""
+	metadata = None
+	styles = None
+
 	EXCEL_TYPES = (
 		str,
 		bool,
@@ -523,52 +536,87 @@ def build_xlsx_data(
 		visible_idx = set(visible_idx)
 
 	result = []
+	column_data = []
 	column_widths = []
-	header_index = 0
 
-	include_hidden_columns = cint(include_hidden_columns)
+	excel_row_idx = 0
+
+	include_filters = cint(include_filters)
 	include_indentation = cint(include_indentation)
+	include_hidden_columns = cint(include_hidden_columns)
+	has_total_row = sbool(data.get("add_total_row"))
 
-	if cint(include_filters) and data.filters:
+	if build_styles:
+		metadata = XLSXMetadata(
+			report_name=data.report_name,
+			filters=data.filters or frappe._dict(),
+			has_filters=include_filters,
+			has_total_row=has_total_row,
+			has_indentation=include_indentation,
+		)
+
+	# adding applied filter rows
+	if include_filters and data.applied_filters:
 		filter_data = []
-		for filter_name, filter_value in data.filters.items():
+		for filter_name, filter_value in data.applied_filters.items():
 			if not filter_value:
 				continue
-			filter_value = (
-				", ".join([cstr(x) for x in filter_value])
-				if isinstance(filter_value, list)
-				else cstr(filter_value)
-			)
-			filter_data.append([cstr(filter_name), filter_value])
+
+			applied_filter = [cstr(filter_name), parse_filter_value(filter_value)]
+
+			if build_styles:
+				metadata.applied_filters_map[excel_row_idx] = applied_filter
+				excel_row_idx += 1
+
+			filter_data.append(applied_filter)
+
 		filter_data.append([])
+		excel_row_idx += 1  # for empty row after filters
 		result += filter_data
 
-	# header is after filters + 1 empty row
-	header_index = len(result)
-
-	column_data = []
+	# adding header row
+	column_idx = 0
 	for column in data.columns:
 		if column.get("hidden") and not include_hidden_columns:
 			continue
+
+		if build_styles:
+			metadata.column_map[column_idx] = column
+			column_idx += 1
+
 		column_data.append(_(column.get("label")))
 		column_width = cint(column.get("width", 0))
-		# to convert into scale accepted by openpyxl
+		# to convert into scale accepted by xlsxwriter
 		column_width /= 10
 		column_widths.append(column_width)
+
 	result.append(column_data)
 
+	excel_row_idx += 1  # for header row
 	last_row_index = len(data.result) - 1
+	handle_indentation = include_indentation and not build_styles
 
 	# build table from result
 	for row_idx, row in enumerate(data.result):
 		# only pick up rows that are visible in the report + total row if added
 		if not (
-			ignore_visible_idx or row_idx in visible_idx or (data.add_total_row and row_idx == last_row_index)
+			ignore_visible_idx or (row_idx in visible_idx) or (has_total_row and row_idx == last_row_index)
 		):
 			continue
 
+		indent = 0
 		row_data = []
 		row_is_dict = isinstance(row, dict)
+
+		if build_styles:
+			metadata.row_map[excel_row_idx] = row
+			excel_row_idx += 1
+
+		if row_is_dict and handle_indentation:
+			indent = row.get("indent", 0) or 0
+
+			if indent:
+				indent = cint(indent)
 
 		for col_idx, column in enumerate(data.columns):
 			if column.get("hidden") and not include_hidden_columns:
@@ -581,14 +629,18 @@ def build_xlsx_data(
 			if not isinstance(cell_value, EXCEL_TYPES):
 				cell_value = cstr(cell_value)
 
-			if row_is_dict and include_indentation and "indent" in row and col_idx == 0:
-				cell_value = ("    " * cint(row["indent"])) + cstr(cell_value)
+			if handle_indentation and col_idx == 0 and indent:
+				cell_value = ("    " * indent) + cstr(cell_value)
 
 			row_data.append(cell_value)
 
 		result.append(row_data)
 
-	return result, column_widths, header_index
+	if build_styles:
+		report = frappe.get_doc("Report", data.report_name)
+		styles = report.get_xlsx_styles(metadata)
+
+	return result, column_widths, styles
 
 
 def add_total_row(
