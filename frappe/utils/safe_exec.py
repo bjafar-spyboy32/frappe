@@ -48,6 +48,8 @@ ARGUMENT_NOT_SET = object()
 SAFE_EXEC_CONFIG_KEY = "server_script_enabled"
 SERVER_SCRIPT_FILE_PREFIX = "<serverscript>"
 
+SAFER_EXEC_CONFIG_KEY = "safer_server_script_enabled"
+
 
 class NamespaceDict(frappe._dict):
 	"""Raise AttributeError if function not found in namespace"""
@@ -86,6 +88,11 @@ def is_safe_exec_enabled() -> bool:
 	return bool(frappe.get_common_site_config(cached=True).get(SAFE_EXEC_CONFIG_KEY))
 
 
+def is_safer_exec_enabled() -> bool:
+	# safer execution of server scripts can only be enabled via common_site_config.json
+	return bool(frappe.get_common_site_config(cached=True).get(SAFER_EXEC_CONFIG_KEY))
+
+
 def safe_exec(
 	script: str,
 	_globals: dict | None = None,
@@ -99,6 +106,9 @@ def safe_exec(
 		docs_cta = _("Read the documentation to know more")
 		msg += f"<br><a href='https://frappeframework.com/docs/user/en/desk/scripting/server-script' target='_blank' rel='noopener noreferrer'>{docs_cta}</a>"
 		frappe.throw(msg, ServerScriptNotEnabled, title="Server Scripts Disabled")
+
+	if is_safer_exec_enabled():
+		return safer_exec(script, None, _locals, script_filename=script_filename)
 
 	# build globals
 	exec_globals = get_safe_globals()
@@ -117,6 +127,35 @@ def safe_exec(
 
 	with safe_exec_flags(), patched_qb():
 		# execute script compiled by RestrictedPython
+		exec(_compile_code(script, filename=filename), exec_globals, _locals)
+
+	return exec_globals, _locals
+
+
+def safer_exec(
+	script: str,
+	_globals: dict | None = None,
+	_locals: dict | None = None,
+	*,
+	restrict_commit_rollback: bool = True,
+	script_filename: str | None = None,
+):
+	exec_globals = get_safer_globals()
+	if _globals:
+		exec_globals.update(_globals)
+
+	if restrict_commit_rollback:
+		# prevent user from using these in docevents
+		exec_globals.frappe.db.pop("commit", None)
+		exec_globals.frappe.db.pop("rollback", None)
+		exec_globals.frappe.db.pop("add_index", None)
+
+	filename = SERVER_SCRIPT_FILE_PREFIX
+
+	if script_filename:
+		filename += f": {frappe.scrub(script_filename)}"
+
+	with safe_exec_flags(), patched_qb():
 		exec(_compile_code(script, filename=filename), exec_globals, _locals)
 
 	return exec_globals, _locals
@@ -164,6 +203,146 @@ def safe_exec_flags():
 	finally:
 		# Always ensure that the flag is decremented
 		frappe.flags.in_safe_exec -= 1
+
+
+def safer_copy_doc(doc, ignore_no_copy=True):
+	assert isinstance(doc, dict)
+	assert isinstance(ignore_no_copy, bool)
+	copied_obj = frappe.copy_doc(doc, ignore_no_copy=ignore_no_copy)
+	return copied_obj.as_dict()
+
+
+def get_doc_as_dict(doctype, name):
+	assert isinstance(doctype, str)
+	assert isinstance(name, (str, int))
+	return frappe.get_doc(doctype, name).as_dict()
+
+
+def safer_get_last_doc(*args, **kwargs):
+	return frappe.get_last_doc(*args, **kwargs).as_dict()
+
+
+def safer_get_cached_doc(*args, **kwargs):
+	return frappe.get_cached_doc(*args, **kwargs).as_dict()
+
+
+def remove_unsafe_fields(fields):
+	return [f for f in fields if "(" not in f]
+
+
+def safe_get_list(*args, **kwargs):
+	if args and len(args) > 1 and isinstance(args[1], list):
+		args = list(args)
+		args[1] = remove_unsafe_fields(args[1])
+
+	kwargs["run"] = True
+	fields = kwargs.get("fields", [])
+	if fields:
+		kwargs["fields"] = remove_unsafe_fields(fields)
+
+	return frappe.db.get_list(
+		*args,
+		**kwargs,
+	)
+
+
+def safe_get_all(*args, **kwargs):
+	kwargs["ignore_permissions"] = True
+	if "limit_page_length" not in kwargs:
+		kwargs["limit_page_length"] = 0
+
+	return safe_get_list(*args, **kwargs)
+
+
+def safer_get_meta(doctype, cached=True):
+	assert isinstance(doctype, str)
+	assert isinstance(cached, bool)
+
+	doc = frappe.get_meta(doctype, cached=cached)
+	return doc.as_dict() if doc else None
+
+
+def safer_get_mapped_doc(
+	from_doctype,
+	from_docname,
+	table_maps,
+	target_doc=None,
+	postprocess=None,
+	ignore_permissions=False,
+	ignore_child_tables=False,
+	cached=False,
+):
+	assert isinstance(from_doctype, str)
+	assert isinstance(from_docname, (str, int))
+	assert isinstance(table_maps, dict)
+	assert isinstance(target_doc, (str, type(None)))
+	assert isinstance(ignore_permissions, bool)
+	assert isinstance(ignore_child_tables, bool)
+	assert isinstance(cached, bool)
+
+	doc = get_mapped_doc(
+		from_doctype,
+		from_docname,
+		table_maps,
+		target_doc=target_doc,
+		postprocess=postprocess,
+		ignore_permissions=ignore_permissions,
+		ignore_child_tables=ignore_child_tables,
+		cached=cached,
+	)
+	return doc.as_dict() if doc else None
+
+
+def safer_new_doc(*args, **kwargs):
+	return frappe.new_doc(*args, **kwargs).as_dict()
+
+
+def safer_sendmail(*args, **kwargs):
+	q = frappe.sendmail(*args, **kwargs)
+	return q.name if q else None
+
+
+def safer_enqueue(function, **kwargs):
+	job = safe_enqueue(function, **kwargs)
+	return job.id if hasattr(job, "id") else None
+
+
+def safer_log_error(
+	title=None, message=None, reference_doctype=None, reference_name=None, *, defer_insert=False
+):
+	assert isinstance(title, (str, type(None)))
+	assert isinstance(message, (str, type(None)))
+	assert isinstance(reference_doctype, (str, type(None)))
+	assert isinstance(reference_name, (str, int, type(None)))
+	assert isinstance(defer_insert, bool)
+
+	log_doc = frappe.log_error(
+		title=title,
+		message=message,
+		reference_doctype=reference_doctype,
+		reference_name=reference_name,
+		defer_insert=defer_insert,
+	)
+	return log_doc.as_dict() if log_doc else None
+
+
+def safer_get_visible_columns(*args, **kwargs):
+	cols = get_visible_columns(*args, **kwargs)
+	return [c.as_dict() for c in cols] if cols is not None else None
+
+
+def safer_get_print(*args, **kwargs):
+	print_obj = frappe.get_print(*args, **kwargs)
+	return print_obj if isinstance(print_obj, (str, bytes)) else None
+
+
+def safer_attach_print(*args, **kwargs):
+	print_obj = frappe.attach_print(*args, **kwargs)
+	fname = print_obj.get("fname")
+	fcontent = print_obj.get("fcontent")
+	if isinstance(fname, str) and isinstance(fcontent, (str, bytes)):
+		return print_obj
+	return None
 
 
 def get_safe_globals():
@@ -319,6 +498,42 @@ def get_safe_globals():
 	# add common python builtins
 	out.update(get_python_builtins())
 
+	return out
+
+
+def get_safer_globals():
+	"""Safer subset of globals"""
+	out = get_safe_globals()
+
+	out.frappe.pop("qb", None)
+	out.frappe.pop("delete_doc", None)
+	out.frappe.pop("render_template", None)
+	out.pop("FrappeClient", None)
+	out.frappe.update(
+		{
+			"copy_doc": safer_copy_doc,
+			"get_meta": safer_get_meta,
+			"new_doc": safer_new_doc,
+			"get_doc": get_doc_as_dict,
+			"get_mapped_doc": safer_get_mapped_doc,
+			"get_last_doc": safer_get_last_doc,
+			"get_cached_doc": safer_get_cached_doc,
+			"get_list": safe_get_list,
+			"get_all": safe_get_all,
+			"sendmail": safer_sendmail,
+			"get_print": safer_get_print,
+			"attach_print": safer_attach_print,
+			"enqueue": safer_enqueue,
+			"log_error": safer_log_error,
+			"get_visible_columns": safer_get_visible_columns,
+		}
+	)
+	out.frappe.db.update(
+		{
+			"get_list": safe_get_list,
+			"get_all": safe_get_all,
+		}
+	)
 	return out
 
 
